@@ -6,6 +6,8 @@
 import { Component } from 'react';
 import { AppStreamer, StreamEvent, StreamProps, DirectConfig, StreamType } from '@nvidia/omniverse-webrtc-streaming-library';
 import { parseSessionToken, defaultConfig, SessionToken, SynthConfig, getIceServers, getSignalingProxy } from './config';
+import { RobotClient, getRawViewerToken } from './robotClient';
+import RobotControlPanel from './RobotControlPanel';
 import './SynthViewer.css';
 
 interface ViewerState {
@@ -16,6 +18,10 @@ interface ViewerState {
 
 export default class SynthViewer extends Component<{}, ViewerState> {
   private config: SynthConfig = defaultConfig;
+  // The per-session G1 robot surface. Owned here so onCustomEvent can feed it
+  // stream-channel telemetry; the RobotControlPanel only ever reads/writes through
+  // its session-capability senders (no spawn/teleport path exists on it).
+  private robotClient: RobotClient | null = null;
 
   constructor(props: {}) {
     super(props);
@@ -39,7 +45,20 @@ export default class SynthViewer extends Component<{}, ViewerState> {
     }
 
     this.setState({ session: result.token, status: 'connecting' });
+    // Bring up the robot control/telemetry sockets. The raw URL-path token is the
+    // signed viewer token; it authorizes the session surface but never operator scope.
+    this.robotClient = new RobotClient({
+      apiBaseUrl: this.config.apiBaseUrl,
+      sessionId: result.token.sessionId,
+      token: getRawViewerToken(),
+    });
+    this.robotClient.connect();
     this.connectToStream(result.token);
+  }
+
+  componentWillUnmount() {
+    this.robotClient?.close();
+    this.robotClient = null;
   }
 
   private async connectToStream(session: SessionToken) {
@@ -81,7 +100,7 @@ export default class SynthViewer extends Component<{}, ViewerState> {
       onStart: (message: StreamEvent) => this.handleStart(message),
       onStop: (message: StreamEvent) => this.handleStop(message),
       onTerminate: (message: StreamEvent) => this.handleTerminate(message),
-      onCustomEvent: (message: any) => console.log('Custom event:', message),
+      onCustomEvent: (message: unknown) => this.handleCustomEvent(message),
     };
 
     try {
@@ -114,6 +133,14 @@ export default class SynthViewer extends Component<{}, ViewerState> {
 
   private handleUpdate(message: StreamEvent) {
     console.log('Stream update:', message);
+  }
+
+  // Stream data-channel custom events. LowState/status telemetry that arrives here
+  // (rather than over the dedicated telemetry WS) is decoded and routed into the
+  // same robot sink; anything that is not a robot frame is ignored. This is a
+  // read path only — it never becomes a second command channel.
+  private handleCustomEvent(message: unknown) {
+    this.robotClient?.ingestCustomEvent(message);
   }
 
   private handleStop(message: StreamEvent) {
@@ -188,6 +215,11 @@ export default class SynthViewer extends Component<{}, ViewerState> {
             <span className="synth-status-dot" />
             CONNECTED | {session.sessionId}
           </div>
+        )}
+
+        {/* G1 robot control + honesty HUD overlay */}
+        {status === 'connected' && session && this.robotClient && (
+          <RobotControlPanel client={this.robotClient} sessionId={session.sessionId} />
         )}
       </div>
     );
